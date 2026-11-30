@@ -44,6 +44,7 @@ EDITIONS = {"basic": "Podstawowa", "extended": "Rozszerzona"}
 RELEASE_URL = f"https://github.com/{GITHUB_USER}/{REPO_NAME}/releases/download"
 CHECKSUM = re.compile(r"[0-9a-f]{64}")
 RELEASE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,79}")
+BASIC_EN_PATH = re.compile(r"files/build-[0-9]+/podstawowa-en")
 
 
 class Cancelled(Exception):
@@ -109,6 +110,20 @@ def save_original(data, target, digest):
             raise ValueError(f"Plik {target.name} zmienił się w trakcie tworzenia kopii.")
 
 
+def diff_originals(info):
+    if "alternateOriginal" in info:
+        return info["original"], info["alternateOriginal"]
+    return (info["original"],)
+
+
+def diff_backup(data, name, info):
+    for digest in diff_originals(info):
+        backup = original_backup(data, name, digest)
+        if backup is not None:
+            return backup, digest
+    return None, None
+
+
 def library_paths(steam_path):
     yield steam_path
     try:
@@ -149,16 +164,31 @@ def release_manifest(payload, language):
     }
 
 
-def fetch_edition(edition, timeout=10):
+def fetch_edition(edition, timeout=10, *, language="en"):
     if edition not in EDITIONS:
         raise ValueError("Wybierz wersję podstawową lub rozszerzoną.")
     response = requests.get(f"{RAW_URL}files/editions.json", timeout=timeout)
     response.raise_for_status()
     payload = response.json()["editions"][edition]
-    archive = payload["archive"]
-    if (payload["edition"] != edition or not RELEASE_TAG.fullmatch(archive["tag"])
-            or not CHECKSUM.fullmatch(archive["sha256"])
-            or not isinstance(archive["size"], int) or archive["size"] <= 0):
+    if edition == "basic" and language == "en" and "en" in payload:
+        payload = payload["en"]
+        if (not BASIC_EN_PATH.fullmatch(payload["rawPath"])
+                or not CHECKSUM.fullmatch(payload["legacyDiffOriginal"])):
+            raise ValueError("Nieprawidłowe dane podstawowej paczki EN.")
+        files = payload["files"]
+        for name in PAYLOAD_FILES:
+            info = files[name]
+            parts = [f"{name}.001", f"{name}.002"] if name == PACKAGE_FILES[0] else [name]
+            if (info.get("parts", [name]) != parts
+                    or type(info["size"]) is not int or info["size"] <= 0):
+                raise ValueError(f"Nieprawidłowe dane pobierania pliku {name}.")
+    else:
+        archive = payload["archive"]
+        if ("rawPath" in payload or not RELEASE_TAG.fullmatch(archive["tag"])
+                or not CHECKSUM.fullmatch(archive["sha256"])
+                or not isinstance(archive["size"], int) or archive["size"] <= 0):
+            raise ValueError("Nieprawidłowe dane paczki wybranej wersji.")
+    if payload["edition"] != edition:
         raise ValueError("Nieprawidłowe dane paczki wybranej wersji.")
     validate_manifest(release_manifest(payload, "en"), "en")
     return payload
@@ -175,6 +205,11 @@ def validate_manifest(manifest, language):
             continue
         if not CHECKSUM.fullmatch(info["original"]):
             raise ValueError(f"Nieprawidłowa suma kontrolna oryginalnego pliku {name}.")
+        if "alternateOriginal" in info or "packageOriginal" in info:
+            alternate = info.get("alternateOriginal", "")
+            if (name != DIFF_FILE or not CHECKSUM.fullmatch(alternate)
+                    or info.get("packageOriginal") not in (info["original"], alternate)):
+                raise ValueError("Nieprawidłowe dane zgodności pliku różnicowego EN.")
 
 
 @contextmanager
@@ -497,7 +532,7 @@ class WWMInstaller(ctk.CTk):
             return
         
         try:
-            server_v = fetch_edition(edition, timeout=5)["version"]
+            server_v = fetch_edition(edition, timeout=5, language=language)["version"]
         except (requests.RequestException, ValueError, KeyError, TypeError):
             server_v = None
 
@@ -586,23 +621,30 @@ class WWMInstaller(ctk.CTk):
             matches(data_path(root, language) / "payload" / (digest + ".pol"), digest)
         )
 
-    def download_file(self, name, target, index, file_info):
+    def download_file(self, name, target, index, file_info, directory="files/en"):
         parts = file_info.get("parts", [name])
+        expected_size = file_info.get("size")
+        written = 0
         with target.open("wb") as stream:
             for part_index, part in enumerate(parts):
                 self.check_cancelled()
-                with requests.get(f"{RAW_URL}files/en/{part}", stream=True, timeout=30) as response:
+                with requests.get(f"{RAW_URL}{directory}/{part}", stream=True, timeout=30) as response:
                     response.raise_for_status()
                     total = int(response.headers.get("Content-Length", 0))
                     downloaded = 0
                     for chunk in response.iter_content(chunk_size=256 * 1024):
                         self.check_cancelled()
+                        written += len(chunk)
+                        if expected_size is not None and written > expected_size:
+                            raise ValueError(f"Niezgodny rozmiar pliku {name}.")
                         stream.write(chunk)
                         downloaded += len(chunk)
                         fraction = downloaded / total if total else 0
                         file_progress = (part_index + fraction) / len(parts)
                         progress = 0.05 + 0.80 * (index + file_progress) / len(PAYLOAD_FILES)
                         self.set_progress(progress, f"Pobieranie: {name}")
+        if expected_size is not None and written != expected_size:
+            raise ValueError(f"Niezgodny rozmiar pliku {name}.")
         if not matches(target, file_info["sha256"]):
             raise ValueError(f"Nieprawidłowa suma kontrolna pliku {name}.")
 
@@ -686,7 +728,7 @@ class WWMInstaller(ctk.CTk):
             response.raise_for_status()
             payload = response.json()
         else:
-            payload = fetch_edition(edition)
+            payload = fetch_edition(edition, language=language)
         validate_manifest(release_manifest(payload, "en"), "en")
         manifest = release_manifest(payload, language)
         validate_manifest(manifest, language)
@@ -718,18 +760,42 @@ class WWMInstaller(ctk.CTk):
             diff_name = DIFF_FILES[language]
             diff_info = files[diff_name]
             previous_diff = previous_files.get(diff_name)
+            target = root / DIFF_DIR / diff_name
+            package_diff = root / PACKAGE_DIR / diff_name
+            if edition is not None and "rawPath" in payload:
+                current = file_hash(target)
+                legacy = payload["legacyDiffOriginal"]
+                original = diff_info["original"]
+                had_legacy_original = current == legacy or (
+                    previous_diff and current == previous_diff["sha256"]
+                    and previous_diff["original"] == legacy
+                    and original_backup(data, diff_name, legacy) is not None
+                )
+                # Steam can retain the old LocalData file while Package has the current build.
+                if matches(package_diff, original):
+                    diff_info["packageOriginal"] = original
+                    diff_info["alternateOriginal"] = legacy
+                    if had_legacy_original:
+                        diff_info["original"] = legacy
+                        diff_info["alternateOriginal"] = original
+                elif had_legacy_original:
+                    raise ValueError("Niezgodny plik różnicowy w Package. Sprawdź spójność plików gry.")
+
             if previous_diff and diff_info["sha256"] != previous_diff["sha256"]:
-                target = root / DIFF_DIR / diff_name
                 if matches(target, previous_diff["sha256"]):
                     original = diff_info["original"]
                     backup = original_backup(data, diff_name, original)
+                    if backup is None and diff_info.get("packageOriginal") == original:
+                        save_original(data, package_diff, original)
+                        backup = original_backup(data, diff_name, original)
                     if backup is None:
                         raise ValueError("Brak aktualnej kopii pliku różnicowego. Sprawdź spójność plików gry.")
                     changes.append((target, previous_diff["sha256"], backup, original))
 
-            if edition is None:
+            if edition is None or "rawPath" in payload:
+                directory = payload["rawPath"] if edition is not None else "files/en"
                 for index, name in enumerate(PAYLOAD_FILES):
-                    self.download_file(name, staging / name, index, payload["files"][name])
+                    self.download_file(name, staging / name, index, payload["files"][name], directory)
             else:
                 self.download_edition(payload, staging)
 
@@ -766,10 +832,10 @@ class WWMInstaller(ctk.CTk):
         diff = root / DIFF_DIR / diff_name
         info = files[diff_name]
         current = file_hash(diff)
-        if current != info["original"]:
-            backup = original_backup(data, diff_name, info["original"])
+        if current not in diff_originals(info):
+            backup, original = diff_backup(data, diff_name, info)
             if backup is not None and (current == info["sha256"] or (current is None and language == "en")):
-                changes.append((diff, current, backup, info["original"]))
+                changes.append((diff, current, backup, original))
             elif current is not None:
                 skipped.append(f"{diff_name} (LocalData)")
 
@@ -800,11 +866,14 @@ class WWMInstaller(ctk.CTk):
                 info = files[diff_name]
                 target = root / DIFF_DIR / diff_name
                 source = data / "payload" / (info["sha256"] + ".pol")
+                if "packageOriginal" in info and not matches(root / PACKAGE_DIR / diff_name, info["packageOriginal"]):
+                    raise ValueError("Niezgodny plik różnicowy w Package. Sprawdź spójność plików gry.")
+                originals = diff_originals(info)
                 current = file_hash(target)
-                if current == info["original"]:
+                if current in originals:
                     save_original(data, target, current)
                 elif current == info["sha256"]:
-                    if original_backup(data, diff_name, info["original"]) is None:
+                    if diff_backup(data, diff_name, info)[0] is None:
                         raise ValueError("Brak zweryfikowanej kopii pliku różnicowego. Sprawdź spójność plików gry.")
                 elif current is not None:
                     raise ValueError("Niezgodna wersja pliku różnicowego. Sprawdź spójność plików gry.")
@@ -812,7 +881,7 @@ class WWMInstaller(ctk.CTk):
                 self.check_cancelled()
                 try:
                     if current is not None:
-                        recovery.prepare([(target, current, [None, info["original"], info["sha256"]])])
+                        recovery.prepare([(target, current, [None, *originals, info["sha256"]])])
                         self.check_cancelled()
                         if file_hash(target) != current:
                             raise ValueError(f"Plik {target.name} zmienił się w trakcie uruchamiania.")
@@ -892,7 +961,7 @@ class WWMInstaller(ctk.CTk):
                 digest = sha256(target)
                 if digest == file_info["sha256"]:
                     patched_since = now
-                elif digest == file_info["original"]:
+                elif digest in diff_originals(file_info):
                     save_original(data, target, digest)
                     if not recovery.pending.exists():
                         recovery.prepare([(target, digest, [None, file_info["sha256"]])])

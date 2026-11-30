@@ -30,6 +30,34 @@
         "tag": "v2.4-2026-11-22",
         "sha256": "b4cb05a253fa1a5758bec38d8563b3b1ebd8ea656f12445bf030412dcc033916",
         "size": 91799020
+      },
+      "en": {
+        "edition": "basic",
+        "version": "2.4-build-26886319",
+        "approvedIds": 311465,
+        "rawPath": "files/build-26886319/podstawowa-en",
+        "legacyDiffOriginal": "b25ce2a3e256368bc88119a21e3a251199b00e5152dbbf7b14312099e1fa6d45",
+        "files": {
+          "translate_words_map_en": {
+            "sha256": "a333670f79e672136517f39fab555c3e49af93889fd93fff27bac7440b6a6bb0",
+            "original": "9a2bb446dc2dcc1e2bb4b1bb3207e2990ef7533341a9035ef376c545c3bbdbef",
+            "size": 65271664,
+            "parts": [
+              "translate_words_map_en.001",
+              "translate_words_map_en.002"
+            ]
+          },
+          "translate_words_map_en__small": {
+            "sha256": "e06500a7231ff66be17a568e717d4c236ea894ebcefc46f3c4f3919d9c81111b",
+            "original": "de48303cca4d06aace5f3cff086903b68636657517cbe663e5e6ae95575c4b49",
+            "size": 169769
+          },
+          "translate_words_map_en_diff": {
+            "sha256": "feb82bb2d3715a5bdb8210e631c91507622070a00ed681cf2b7dab281273d271",
+            "original": "e977542786233b28b857f2cd1e53a94bfe474031335a93e4ed7570dbff0e3067",
+            "size": 27399506
+          }
+        }
       }
     },
     "extended": {
